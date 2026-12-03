@@ -3,6 +3,7 @@ import { AbortableAsyncIterator, parseJSON } from './utils.js'
 import 'whatwg-fetch'
 
 import type {
+  ChatSession,
   ChatRequest,
   ChatResponse,
   Config,
@@ -18,6 +19,7 @@ import type {
   GenerateRequest,
   GenerateResponse,
   ListResponse,
+  Message,
   ProgressResponse,
   PullRequest,
   PushRequest,
@@ -34,10 +36,76 @@ import type {
 } from './interfaces.js'
 import { defaultHost } from './constant.js'
 
+/**
+ * Parses an Ollama keep_alive value into milliseconds for comparison.
+ * Numbers are expressed in seconds; strings may carry a unit suffix
+ * ("300ms", "1.5h", "2h45m", ...). A value of -1 keeps the model loaded
+ * indefinitely and therefore compares as the largest possible duration.
+ * @param keepAlive - The keep_alive value.
+ * @returns The duration in milliseconds, or undefined when keepAlive is undefined.
+ */
+const keepAliveToMs = (keepAlive?: string | number): number | undefined => {
+  if (keepAlive === undefined) {
+    return undefined
+  }
+  if (typeof keepAlive === 'number') {
+    return keepAlive === -1 ? Infinity : keepAlive * 1000
+  }
+  if (keepAlive.trim() === '-1') {
+    return Infinity
+  }
+  const durationPattern = /(-?(?:\d+(?:\.\d+)?|\.\d+))\s*(ms|s|m|h)?/g
+  const unitToMs: Record<string, number> = {
+    ms: 1,
+    s: 1000,
+    m: 60 * 1000,
+    h: 60 * 60 * 1000
+  }
+  let totalMs = 0
+  let matched = false
+  for (const match of keepAlive.matchAll(durationPattern)) {
+    const value = Number.parseFloat(match[1])
+    const unit = match[2] ?? 's'
+    if (Number.isNaN(value)) {
+      continue
+    }
+    totalMs += value * unitToMs[unit]
+    matched = true
+  }
+  return matched ? totalMs : undefined
+}
+
+/**
+ * Returns whichever keep_alive value represents the longer duration, so a
+ * short request can never lower the keep_alive already granted to a session.
+ */
+const maxKeepAlive = (
+  current: string | number | undefined,
+  candidate: string | number | undefined
+): string | number | undefined => {
+  if (candidate === undefined) {
+    return current
+  }
+  if (current === undefined) {
+    return candidate
+  }
+  const currentMs = keepAliveToMs(current)
+  const candidateMs = keepAliveToMs(candidate)
+  if (currentMs === undefined) {
+    return candidate
+  }
+  if (candidateMs === undefined) {
+    return current
+  }
+  return candidateMs > currentMs ? candidate : current
+}
+
 export class Ollama {
   protected readonly config: Config
   protected readonly fetch: Fetch
   protected readonly ongoingStreamedRequests: AbortableAsyncIterator<object>[] = []
+  // Client-side conversation state, keyed by ChatRequest.session_id.
+  protected readonly chatSessions: Map<string, ChatSession> = new Map()
 
   constructor(config?: Partial<Config>) {
     this.config = {
@@ -52,14 +120,30 @@ export class Ollama {
     this.fetch = config?.fetch ?? fetch
   }
 
-
-
-  // Abort any ongoing streamed requests to Ollama
-  public abort() {
+  // Abort ongoing streamed requests. When sessionId is provided only the
+  // requests belonging to that session are aborted; otherwise every ongoing
+  // streamed request is aborted.
+  public abort(sessionId?: string) {
+    const remaining: AbortableAsyncIterator<object>[] = []
     for (const request of this.ongoingStreamedRequests) {
-      request.abort()
+      if (sessionId === undefined || request.sessionId === sessionId) {
+        request.abort()
+      } else {
+        remaining.push(request)
+      }
     }
     this.ongoingStreamedRequests.length = 0
+    this.ongoingStreamedRequests.push(...remaining)
+  }
+
+  /**
+   * Returns the tracked state of a chat session, or undefined when the
+   * session_id has not been used.
+   * @param sessionId - The session identifier passed to chat().
+   * @returns The session history and keep_alive ceiling.
+   */
+  public getSession(sessionId: string): ChatSession | undefined {
+    return this.chatSessions.get(sessionId)
   }
 
   /**
@@ -76,8 +160,16 @@ export class Ollama {
   protected async processStreamableRequest<T extends object>(
     endpoint: string,
     request: { stream?: boolean } & Record<string, any>,
+    streamOptions?: {
+      sessionId?: string
+      onMessage?: (message: T) => void
+      onAbort?: () => void
+      onComplete?: () => void
+    }
   ): Promise<T | AbortableAsyncIterator<T>> {
     request.stream = request.stream ?? false
+    // session_id is a client-only concept; the Ollama API must not receive it.
+    delete request.session_id
     const host = `${this.config.host}/api/${endpoint}`
     if (request.stream) {
       const abortController = new AbortController()
@@ -95,13 +187,15 @@ export class Ollama {
         abortController,
         itr,
         () => {
-          const i = this.ongoingStreamedRequests.indexOf(abortableAsyncIterator)
+          const tracked = abortableAsyncIterator as unknown as AbortableAsyncIterator<object>
+          const i = this.ongoingStreamedRequests.indexOf(tracked)
           if (i > -1) {
             this.ongoingStreamedRequests.splice(i, 1)
           }
         },
+        streamOptions
       )
-      this.ongoingStreamedRequests.push(abortableAsyncIterator)
+      this.ongoingStreamedRequests.push(abortableAsyncIterator as unknown as AbortableAsyncIterator<object>)
       return abortableAsyncIterator
     }
     const response = await utils.post(this.fetch, host, request, {
@@ -173,7 +267,100 @@ async encodeImage(image: Uint8Array | string): Promise<string> {
         }
       }
     }
-    return this.processStreamableRequest<ChatResponse>('chat', request)
+    const sessionId = request.session_id
+    if (sessionId === undefined) {
+      return this.processStreamableRequest<ChatResponse>('chat', request)
+    }
+
+    const session = this.chatSessions.get(sessionId) ?? { messages: [] }
+
+    // Record the new user turns first so they survive an aborted reply.
+    if (request.messages) {
+      session.messages.push(...request.messages)
+    }
+
+    // Keep the longest keep_alive seen in the session; a short request must
+    // never shorten the model's lifetime already granted to this session.
+    session.keep_alive = maxKeepAlive(session.keep_alive, request.keep_alive)
+    this.chatSessions.set(sessionId, session)
+
+    // Replay only complete history. Messages flagged incomplete are kept for
+    // display but are not sent back to the model.
+    const outgoingMessages = session.messages.filter(
+      (message) => message.incomplete !== true
+    )
+    const outgoingRequest: ChatRequest = {
+      ...request,
+      messages: outgoingMessages,
+      keep_alive: session.keep_alive
+    }
+
+    if (!request.stream) {
+      const response = await this.processStreamableRequest<ChatResponse>(
+        'chat',
+        outgoingRequest as Record<string, any>
+      )
+      if (response instanceof AbortableAsyncIterator) {
+        return response
+      }
+      session.messages.push(response.message)
+      return response
+    }
+
+    const assistantMessage: Message = { role: 'assistant', content: '' }
+    let receivedChunk = false
+
+    const mergeToolCalls = (target: Message, incoming: Message): void => {
+      if (!incoming.tool_calls) {
+        return
+      }
+      target.tool_calls = target.tool_calls ?? []
+      for (const toolCall of incoming.tool_calls) {
+        const existing = target.tool_calls.find(
+          (entry) =>
+            entry.function.name === toolCall.function.name &&
+            Boolean(toolCall.function.arguments)
+        )
+        if (existing) {
+          existing.function.arguments = {
+            ...existing.function.arguments,
+            ...toolCall.function.arguments
+          }
+        } else {
+          target.tool_calls.push(toolCall)
+        }
+      }
+    }
+
+    return this.processStreamableRequest<ChatResponse>(
+      'chat',
+      outgoingRequest as Record<string, any>,
+      {
+        sessionId,
+        onMessage: (chunk: ChatResponse) => {
+          receivedChunk = true
+          const incoming = chunk.message
+          assistantMessage.content += incoming.content ?? ''
+          if (incoming.thinking) {
+            assistantMessage.thinking =
+              (assistantMessage.thinking ?? '') + incoming.thinking
+          }
+          mergeToolCalls(assistantMessage, incoming)
+        },
+        onAbort: () => {
+          // Leave the partial reply visible in history, but mark it so the
+          // next turn does not treat it as a completed assistant message.
+          if (!receivedChunk) {
+            return
+          }
+          const partial: Message = { ...assistantMessage, incomplete: true }
+          session.messages.push(partial)
+        },
+        onComplete: () => {
+          session.messages.push({ ...assistantMessage })
+        }
+      }
+    )
   }
 
   create(

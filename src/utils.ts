@@ -24,22 +24,43 @@ class ResponseError extends Error {
  * An AsyncIterator which can be aborted
  */
 export class AbortableAsyncIterator<T extends object> {
+  public readonly sessionId?: string
   private readonly abortController: AbortController
   private readonly itr: AsyncGenerator<T | ErrorResponse>
   private readonly doneCallback: () => void
+  private readonly onMessageCallback?: (message: T) => void
+  private readonly onAbortCallback?: () => void
+  private readonly onCompleteCallback?: () => void
+  private aborted = false
 
   constructor(
     abortController: AbortController,
     itr: AsyncGenerator<T | ErrorResponse>,
     doneCallback: () => void,
+    options?: {
+      sessionId?: string
+      onMessage?: (message: T) => void
+      onAbort?: () => void
+      onComplete?: () => void
+    },
   ) {
     this.abortController = abortController
     this.itr = itr
     this.doneCallback = doneCallback
+    this.sessionId = options?.sessionId
+    this.onMessageCallback = options?.onMessage
+    this.onAbortCallback = options?.onAbort
+    this.onCompleteCallback = options?.onComplete
+  }
+
+  get isAborted(): boolean {
+    return this.aborted
   }
 
   abort() {
+    this.aborted = true
     this.abortController.abort()
+    this.onAbortCallback?.()
   }
 
   async *[Symbol.asyncIterator]() {
@@ -47,11 +68,13 @@ export class AbortableAsyncIterator<T extends object> {
       if ('error' in message) {
         throw new Error(message.error)
       }
+      this.onMessageCallback?.(message)
       yield message
       // message will be done in the case of chat and generate
       // message will be success in the case of a progress response (pull, push, create)
       if ((message as any).done || (message as any).status === 'success') {
         this.doneCallback()
+        this.onCompleteCallback?.()
         return
       }
     }

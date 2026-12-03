@@ -76,6 +76,10 @@ export interface Message {
   images?: Uint8Array[] | string[]
   tool_calls?: ToolCall[]
   tool_name?: string
+  // True when the assistant message is a partial reply left by an aborted
+  // request. It stays visible in the session history but is excluded from the
+  // messages sent to the server on subsequent turns.
+  incomplete?: boolean
 }
 
 export interface ToolCall {
@@ -116,12 +120,30 @@ export interface ChatRequest {
   stream?: boolean
   format?: string | object
   keep_alive?: string | number // a number (seconds) or a string with a duration unit suffix ("300ms", "1.5h", "2h45m", etc)
+  // Optional client-side conversation identifier. When set, the client keeps a
+  // per-session message history and keep_alive ceiling: follow-up requests
+  // automatically include prior messages and keep_alive is never lowered by a
+  // shorter request. This field is stripped before the request is sent.
+  session_id?: string
   tools?: Tool[]
   think?: boolean | 'high' | 'medium' | 'low'
   logprobs?: boolean
   top_logprobs?: number
 
   options?: Partial<Options>
+}
+
+/**
+ * Client-side conversation state keyed by {@link ChatRequest.session_id}.
+ */
+export interface ChatSession {
+  // Full conversation history, including assistant replies flagged as
+  // incomplete after an abort. Only complete messages are replayed to the
+  // server on the next turn.
+  messages: Message[]
+  // Longest keep_alive requested within the session. The original
+  // representation (number of seconds or duration string) is preserved.
+  keep_alive?: string | number
 }
 
 export interface PullRequest {
