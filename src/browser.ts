@@ -395,4 +395,13 @@ export default new Ollama()
 // export all types from the main entry point so that packages importing types dont need to specify paths
 export * from './interfaces.js'
 
+export { StreamQueue, MemoryQueueStore, QueueConsumer } from './queue.js'
+export type {
+  ConsumerOptions,
+  PersistedQueue,
+  QueueRecord,
+  QueueStore,
+  StreamQueueOptions,
+} from './queue.js'
+
 export type { AbortableAsyncIterator }

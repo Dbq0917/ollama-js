@@ -46,6 +46,47 @@ for await (const part of response) {
 }
 ```
 
+## Queueing streamed responses
+
+`StreamQueue` sits between a streaming source and its consumers, buffering
+each parsed message as a durable record instead of emitting it directly. It
+is useful when a stream must survive reconnects, pauses, multiple viewers, or
+process restarts:
+
+- **Resume without loss or duplication** — if the connection drops, call
+  `ingest` again with the reconnected stream. Records are de-duplicated by
+  id, so redelivered messages are only emitted once and nothing already
+  queued is lost.
+- **Real pause** — `consumer.pause()` holds the consumer's cursor;
+  `consumer.resume()` continues from the next undelivered record rather than
+  replaying from the start.
+- **Multiple consumers** — each named consumer has its own cursor over the
+  same records, so a fast consumer never disturbs a slow one.
+- **Durable progress** — pass a `QueueStore` (e.g. `FileQueueStore` in
+  Node.js) and cursors and pending records survive process restarts.
+- **Schema migration** — a `normalize` hook recognizes older record shapes
+  and fills in defaults for missing fields.
+- **Bounded memory** — records every consumer has passed are compacted away,
+  so long replays do not grow memory without limit.
+
+```javascript
+import ollama, { StreamQueue, FileQueueStore } from 'ollama'
+
+const queue = await StreamQueue.open({
+  store: new FileQueueStore('./stream-state.json'),
+  normalize: (raw) => ({ offset: 0, ...raw }), // defaults for old shapes
+})
+
+// ingest a response body; safe to call again after a reconnect
+const response = await ollama.chat({ model: 'llama3.1', messages, stream: true })
+await queue.ingest(response) // or any ReadableStream<Uint8Array> / AsyncIterable
+
+const screen = queue.consumer('screen')
+for await (const record of screen) {
+  console.log(record.value)
+}
+```
+
 ## Cloud Models
 
 Run larger models by offloading to Ollama’s cloud while keeping your local workflow.
