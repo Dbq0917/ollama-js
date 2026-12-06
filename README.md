@@ -54,19 +54,19 @@ Run larger models by offloading to Ollama’s cloud while keeping your local wor
 
 ### Run via local Ollama
 
-1) Sign in (one-time):
+1. Sign in (one-time):
 
 ```
 ollama signin
 ```
 
-2) Pull a cloud model:
+2. Pull a cloud model:
 
 ```
 ollama pull gpt-oss:120b-cloud
 ```
 
-3) Use as usual (offloads automatically):
+3. Use as usual (offloads automatically):
 
 ```javascript
 import { Ollama } from 'ollama'
@@ -86,13 +86,13 @@ for await (const part of response) {
 
 Access cloud models directly by pointing the client at `https://ollama.com`.
 
-1) Create an [API key](https://ollama.com/settings/keys), then set the `OLLAMA_API_KEY` environment variable:
+1. Create an [API key](https://ollama.com/settings/keys), then set the `OLLAMA_API_KEY` environment variable:
 
 ```
 export OLLAMA_API_KEY=your_api_key
 ```
 
-2) Generate a response via the cloud API:
+2. Generate a response via the cloud API:
 
 ```javascript
 import { Ollama } from 'ollama'
@@ -130,7 +130,7 @@ ollama.chat(request)
     - `role` `<string>`: The role of the message sender ('user', 'system', or 'assistant').
     - `content` `<string>`: The content of the message.
     - `images` `<Uint8Array[] | string[]>`: (Optional) Images to be included in the message, either as Uint8Array or base64 encoded strings.
-    - `tool_name` `<string>`: (Optional) Add the name of the tool that was executed to inform the model of the result 
+    - `tool_name` `<string>`: (Optional) Add the name of the tool that was executed to inform the model of the result
   - `format` `<string>`: (Optional) Set the expected format of the response (`json`).
   - `stream` `<boolean>`: (Optional) When true an `AsyncGenerator` is returned.
   - `think` `<boolean | "high" | "medium" | "low">`: (Optional) Enable model thinking. Use `true`/`false` or specify a level. Requires model support.
@@ -270,8 +270,10 @@ ollama.embed(request)
 - Returns: `<EmbedResponse>`
 
 ### web search
-- Web search capability requires an Ollama account. [Sign up on ollama.com](https://ollama.com/signup) 
+
+- Web search capability requires an Ollama account. [Sign up on ollama.com](https://ollama.com/signup)
 - Create an API key by visiting https://ollama.com/settings/keys
+
 ```javascript
 ollama.webSearch(request)
 ```
@@ -411,3 +413,43 @@ To build the project files run:
 ```sh
 npm run build
 ```
+
+## Conversation persistence
+
+The `conversation` namespace (`src/conversation/`) adds a branch-safe multi-turn
+conversation store for assistant apps:
+
+- Re-answering an earlier turn forks a new branch at that question slot; the old
+  branch and all its rounds are preserved and can be switched back to.
+- State is persisted atomically with the active branch/head and a monotonic
+  revision, so app restarts and extra tabs resume the original branch; tabs sync
+  via storage events and stale writes are rejected with
+  `ConversationConflictError`.
+- In-flight turns live in a separate pending staging key and are discarded on
+  failure/recovery, so a broken stream never leaves an empty unanswered slot.
+- Legacy whole-transcript shapes (message arrays, `{question, answer}` pairs,
+  role-marked text, wrapped/double-encoded JSON) are migrated to the v1 tree.
+- Context assembly compacts the oldest rounds first when a token cap is hit and
+  always keeps the most recent rounds verbatim; stored rounds are never deleted.
+
+```ts
+import { conversation } from 'ollama'
+
+const registry = new conversation.ConversationRegistry(
+  new conversation.FileKvStorage('/tmp/chats'),
+)
+const chat = registry.create({ id: 'chat-1' })
+await chat.ask('Hello', (messages) =>
+  ollama.chat({ model: 'llama3', messages, stream: true }),
+)
+await chat.reanswerAt(chat.activePath[1].id, { answer: 'A new answer' })
+```
+
+The conversation test group (re-answer branching, two-tab sync, broken stream,
+legacy migration, compaction) runs with:
+
+```sh
+npm run test:conversation
+```
+
+See `src/conversation/README.md` for the full data model and API reference.

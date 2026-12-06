@@ -68,3 +68,6 @@ export default new Ollama()
 export * from './interfaces.js'
 
 export type { AbortableAsyncIterator }
+
+// 多轮对话保存层：分支重答、跨标签同步、断流原子性、旧格式迁移与上下文压缩
+export * as conversation from './conversation/index.js'

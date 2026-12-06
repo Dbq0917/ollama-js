@@ -21,8 +21,9 @@
   "scripts": {
     "format": "prettier --write .",
     "test": "vitest --run",
+    "test:conversation": "vitest --run test/conversation.test.ts",
     "build": "unbuild",
-    "lint": "eslint ./src/*",
+    "lint": "eslint ./src --ext .ts",
     "prepublishOnly": "npm run build"
   },
   "homepage": "https://github.com/ollama/ollama-js",
@@ -34,6 +35,7 @@
   "license": "MIT",
   "devDependencies": {
     "@swc/core": "^1.3.14",
+    "@types/node": "^20.11.0",
     "@types/whatwg-fetch": "^0.0.33",
     "@typescript-eslint/eslint-plugin": "^5.42.1",
     "@typescript-eslint/parser": "^5.42.1",
